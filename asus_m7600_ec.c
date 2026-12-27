@@ -232,6 +232,13 @@ static inline void ec_raw_write_u8(const struct asus_m7600_variant *v,
 	outb(val, v->port_data);
 }
 
+/*
+ * Note on I/O port ownership: request_region(0x0381, 3, ...) is intentionally
+ * omitted to stay compatible with ACPI DSDT SystemIO OperationRegions (BRIH /
+ * BRAM), matching mainline drivers/hwmon/asus-ec-sensors.c. Synchronization
+ * is enforced via CMUT (outer) and the ACPI Global Lock (inner). Userspace
+ * /dev/port bypasses ioport_resource regardless.
+ */
 static int asus_m7600_ec_lock(struct asus_m7600_data *data,
 			      struct asus_m7600_lock_ctx *ctx)
 {
@@ -354,6 +361,21 @@ static bool asus_m7600_guard_needed_locked(const struct asus_m7600_data *data)
 	return false;
 }
 
+/*
+ * Must be called while holding data->lock. Uses only non-blocking
+ * schedule_delayed_work() / cancel_delayed_work() (never _sync under lock)
+ * so concurrent sysfs writes and guard ticks cannot lose a pending guard.
+ */
+static void asus_m7600_sync_guard_locked(struct asus_m7600_data *data,
+					 unsigned long delay)
+{
+	if (!data->unloading && !data->suspended &&
+	    asus_m7600_guard_needed_locked(data))
+		schedule_delayed_work(&data->guard_work, delay);
+	else
+		cancel_delayed_work(&data->guard_work);
+}
+
 static void asus_m7600_restore_both_auto(struct asus_m7600_data *data,
 					 const char *reason)
 {
@@ -373,7 +395,7 @@ static void asus_m7600_restore_both_auto(struct asus_m7600_data *data,
 	dev_info(data->dev, "restored both fans to BIOS auto (%s)\n", reason);
 }
 
-/* Lock-free emergency restore for atomic panic context only */
+/* Best-effort lock-free emergency restore for atomic panic context only */
 static void
 asus_m7600_emergency_restore_auto_nolock(const struct asus_m7600_variant *v)
 {
@@ -448,14 +470,15 @@ static void asus_m7600_guard_work_fn(struct work_struct *work)
 	u8 flags[FAN_COUNT], dcr[FAN_COUNT];
 	u16 rpm[FAN_COUNT];
 	bool released[FAN_COUNT] = { false, false };
-	bool ecpu_valid, reschedule;
+	bool ecpu_valid;
 	int ch, ret;
 
 	ret = asus_m7600_ec_lock(data, &ctx);
 	if (ret) {
-		if (!READ_ONCE(data->unloading) && !READ_ONCE(data->suspended))
-			schedule_delayed_work(&data->guard_work,
-					      msecs_to_jiffies(EC_GUARD_INTERVAL_MS));
+		mutex_lock(&data->lock);
+		asus_m7600_sync_guard_locked(data,
+					     msecs_to_jiffies(EC_GUARD_INTERVAL_MS));
+		mutex_unlock(&data->lock);
 		return;
 	}
 
@@ -562,13 +585,9 @@ static void asus_m7600_guard_work_fn(struct work_struct *work)
 		ec_mirror_fan_rpm_locked(data, ch, rpm[ch]);
 	}
 
-	reschedule = !data->unloading && !data->suspended &&
-		     asus_m7600_guard_needed_locked(data);
+	asus_m7600_sync_guard_locked(data,
+				     msecs_to_jiffies(EC_GUARD_INTERVAL_MS));
 	asus_m7600_ec_unlock(data, &ctx);
-
-	if (reschedule)
-		schedule_delayed_work(&data->guard_work,
-				      msecs_to_jiffies(EC_GUARD_INTERVAL_MS));
 }
 
 /* hwmon callbacks */
@@ -739,8 +758,6 @@ static int asus_m7600_hwmon_write(struct device *dev,
 	const struct asus_m7600_variant *v = data->variant;
 	struct asus_m7600_lock_ctx ctx;
 	struct asus_m7600_fan_state *fs;
-	bool start_guard = false;
-	bool stop_guard = false;
 	int ret;
 
 	if (type != hwmon_pwm || channel < 0 || channel >= FAN_COUNT)
@@ -790,8 +807,6 @@ static int asus_m7600_hwmon_write(struct device *dev,
 			fs->target_pwm = 0xFF;
 			fs->rpm_mirrored = false;
 			ec_apply_fan_boost_locked(v, channel);
-			if (!asus_m7600_guard_needed_locked(data))
-				stop_guard = true;
 			break;
 
 		case FAN_MODE_MANUAL:
@@ -807,8 +822,6 @@ static int asus_m7600_hwmon_write(struct device *dev,
 			fs->user_mode = FAN_MODE_MANUAL;
 			fs->rpm_mirrored = false;
 			ec_apply_fan_manual_locked(v, channel, fs->target_pwm);
-			if (!data->suspended)
-				start_guard = true;
 			break;
 
 		case FAN_MODE_AUTO:
@@ -816,18 +829,13 @@ static int asus_m7600_hwmon_write(struct device *dev,
 			fs->crit_latched = false;
 			fs->rpm_mirrored = false;
 			ec_apply_fan_auto_locked(v, channel);
-			if (!asus_m7600_guard_needed_locked(data))
-				stop_guard = true;
 			break;
 		}
 
+		asus_m7600_sync_guard_locked(data,
+					     msecs_to_jiffies(EC_GUARD_INTERVAL_MS));
 out_unlock:
 		asus_m7600_ec_unlock(data, &ctx);
-		if (start_guard)
-			schedule_delayed_work(&data->guard_work,
-					      msecs_to_jiffies(EC_GUARD_INTERVAL_MS));
-		else if (stop_guard)
-			cancel_delayed_work(&data->guard_work);
 		return ret;
 	}
 
@@ -871,7 +879,6 @@ static int asus_m7600_probe(struct platform_device *pdev)
 	acpi_status st;
 	u8 id_hi, id_lo, ver, ctr0;
 	u16 chip_id;
-	bool start_guard;
 	int ch, ret;
 
 	probe_err = 0;
@@ -941,7 +948,6 @@ static int asus_m7600_probe(struct platform_device *pdev)
 		}
 	}
 
-	start_guard = asus_m7600_guard_needed_locked(data);
 	asus_m7600_ec_unlock(data, &ctx);
 
 	dev_info(dev,
@@ -982,8 +988,9 @@ static int asus_m7600_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	if (start_guard)
-		schedule_delayed_work(&data->guard_work, 0);
+	mutex_lock(&data->lock);
+	asus_m7600_sync_guard_locked(data, 0);
+	mutex_unlock(&data->lock);
 
 	return 0;
 }
@@ -1043,7 +1050,6 @@ static int asus_m7600_resume(struct device *dev)
 	struct asus_m7600_data *data = dev_get_drvdata(dev);
 	const struct asus_m7600_variant *v;
 	struct asus_m7600_lock_ctx ctx;
-	bool start_guard = false;
 	u8 ecpu, egpt;
 	int ch, ret;
 
@@ -1053,10 +1059,23 @@ static int asus_m7600_resume(struct device *dev)
 	v = data->variant;
 	ret = asus_m7600_ec_lock(data, &ctx);
 	if (ret) {
+		/*
+		 * Suspend already restored hardware to BIOS auto. Reset cached
+		 * state to match so sysfs and userspace stay consistent.
+		 */
 		mutex_lock(&data->lock);
 		data->suspended = false;
+		data->cpu_invalid_ticks = 0;
+		for (ch = 0; ch < FAN_COUNT; ch++) {
+			data->fan[ch].user_mode = FAN_MODE_AUTO;
+			data->fan[ch].crit_latched = false;
+			data->fan[ch].rpm_mirrored = false;
+		}
+		cancel_delayed_work(&data->guard_work);
 		mutex_unlock(&data->lock);
-		dev_warn(dev, "failed to lock EC on resume (%d)\n", ret);
+		dev_warn(dev,
+			 "failed to lock EC on resume (%d); keeping BIOS auto state\n",
+			 ret);
 		return 0;
 	}
 
@@ -1124,13 +1143,11 @@ static int asus_m7600_resume(struct device *dev)
 			ec_restore_fan_user_mode_locked(data, FAN_GPU);
 		}
 
-		start_guard = asus_m7600_guard_needed_locked(data);
 	}
 
+	asus_m7600_sync_guard_locked(data,
+				     msecs_to_jiffies(EC_GUARD_INTERVAL_MS));
 	asus_m7600_ec_unlock(data, &ctx);
-
-	if (start_guard)
-		schedule_delayed_work(&data->guard_work, 0);
 
 	return 0;
 }

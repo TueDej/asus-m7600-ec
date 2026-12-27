@@ -11,7 +11,7 @@ Standalone Linux `hwmon` kernel module for the **ASUS Vivobook Pro 16X M7600** (
 |---|---|---|---|
 | `M7600QE` | `M7600QE.312` | ITE IT5125E (`0x5125`) | I2EC ports `0x0381`–`0x0383` |
 
-- Synchronizes with ACPI AML using `\_SB.PCI0.SBRG.EC0.CMUT` (outer) and the ACPI Global Lock (inner), always restoring `BRAH` (`0x0381`) to `0xC9` before unlocking.
+- Synchronizes with ACPI AML using `\_SB.PCI0.SBRG.EC0.CMUT` (outer) and the ACPI Global Lock (inner), always restoring `BRAH` (`0x0381`) to `0xC9` before unlocking. Exclusive `request_region()` is intentionally omitted for compatibility with the DSDT `BRIH`/`BRAM` `SystemIO` `OperationRegion`s (matching mainline `asus-ec-sensors`).
 - Never accesses NVIDIA PCI config space or NVML, preserving Optimus RTD3 (`D3cold`).
 
 ## Sysfs `hwmon` ABI
@@ -48,7 +48,7 @@ HWMON=$(grep -l '^asus_m7600_ec$' /sys/class/hwmon/hwmon*/name | xargs dirname)
   - Latches full-speed boost (`0xC0`, `DCR = 0xFF`) if `ECPU >= cpu_crit_c`, `ECPU` is invalid for 3 consecutive ticks, or `EGPT >= gpu_crit_c`.
   - Releases with 5°C hysteresis (`<= crit - 5`).
   - Re-asserts manual PWM if the EC resets flags or `DCR` (e.g., `Fn+F` or AC plug/unplug).
-- **Lifecycle restore:** Automatically restores both fans to BIOS auto on module unload (`rmmod`), suspend/hibernate, shutdown, reboot, and kernel panic (lock-free emergency path).
+- **Lifecycle restore:** Automatically restores both fans to BIOS auto on module unload (`rmmod`), suspend/hibernate, shutdown, reboot, and kernel panic (best-effort lock-free emergency path).
 
 ## Build & Void Linux Installation
 
