@@ -1,3 +1,6 @@
+> [!WARNING]
+> **This project was totally vibe-coded. Use at your own risk. It might actually blow out your fans or melt your chips (:**
+
 # asus-m7600-ec
 
 Standalone Linux `hwmon` kernel module for the **ASUS Vivobook Pro 16X M7600** (currently live-verified on **M7600QE**, BIOS `M7600QE.312`) providing direct dual-fan PWM control, 1-RPM tachometer telemetry, and EC temperature sensors on the ITE **IT5125E** Embedded Controller.
